@@ -72,9 +72,9 @@ groq_api_key = _resolve_groq_key()
 st.markdown(
     """
 <style>
-    /* Clean page layout & breathing room */
+    /* Clean page layout & breathing room below Streamlit header */
     .block-container {
-        padding-top: 1.5rem !important;
+        padding-top: 3.4rem !important;
         padding-bottom: 2.5rem !important;
         max-width: 1180px;
     }
