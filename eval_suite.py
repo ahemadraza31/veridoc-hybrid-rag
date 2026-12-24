@@ -1,15 +1,32 @@
 import json
 import os
-import re
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional, Tuple
 from dotenv import load_dotenv
-from langchain_groq import ChatGroq
 from ingest import get_sample_document
 from prompts import build_grounded_prompt
-from retrieval import build_or_update_index, retrieve_and_rerank, strip_think_tags
+from llm_utils import DEFAULT_MODEL, MODEL_MAX_TOKENS, MODEL_OPTIONS
+from retrieval import (
+    build_or_update_index,
+    retrieve_and_rerank,
+    strip_think_tags,
+    is_not_found_response,
+    validate_citations,
+    format_context_chunks,
+)
 
-GENERATOR_MODEL = "qwen/qwen3.8-27b"
+GENERATOR_MODEL = DEFAULT_MODEL
 JUDGE_MODEL = "openai/gpt-oss-120b"
+
+
+def _make_groq_llm(model_name: str, api_key: str):
+    from langchain_groq import ChatGroq
+
+    return ChatGroq(
+        model_name=model_name,
+        temperature=0.0,
+        max_tokens=MODEL_MAX_TOKENS.get(model_name, 1024),
+        api_key=api_key,
+    )
 
 # Curated ground-truth evaluation dataset for the Enterprise Architecture doc (5 In-Domain + 5 Off-Topic)
 EVAL_DATASET: List[Dict[str, Any]] = [
@@ -86,6 +103,30 @@ EVAL_DATASET: List[Dict[str, Any]] = [
 ]
 
 
+def _resolve_separate_judge_model(generator_model: str, requested_judge: str) -> str:
+    """Ensure the judge model differs from the generator model whenever possible."""
+    if requested_judge and requested_judge != generator_model:
+        return requested_judge
+    for candidate in ("openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b", *MODEL_OPTIONS):
+        if candidate != generator_model:
+            return candidate
+    return requested_judge or JUDGE_MODEL
+
+
+def _extract_first_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
+    """Safely extract the first valid JSON object using JSONDecoder without greedy regex matching."""
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(raw_text):
+        if ch == "{":
+            try:
+                obj, _ = decoder.raw_decode(raw_text, idx)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
 def _build_judge_prompt(context_str: str, expected_answer: str, generated_answer: str) -> str:
     return f"""Evaluate the Generated Answer using two separate 0-100 scores and return ONLY valid JSON:
 {{"faithfulness": <int 0-100>, "correctness": <int 0-100>, "rationale": "<one sentence for faithfulness; one sentence for correctness>"}}
@@ -106,24 +147,20 @@ Generated Answer:
 
 
 def _evaluate_with_judge(
-    judge_llm: ChatGroq, context_str: str, expected_answer: str, generated_answer: str
-):
+    judge_llm: Any, context_str: str, expected_answer: str, generated_answer: str
+) -> Tuple[Optional[float], Optional[float], str, bool]:
     judge_prompt = _build_judge_prompt(context_str, expected_answer, generated_answer)
     judge_raw = strip_think_tags(judge_llm.invoke(judge_prompt).content)
-    f_score, c_score = 80.0, 80.0
-    rationale = "Fallback to default 80.0 due to JSON parse error."
-    parsed_ok = False
-    match = re.search(r"\{.*\}", judge_raw, flags=re.DOTALL)
-    if match:
+    parsed = _extract_first_json_object(judge_raw)
+    if parsed is not None and "faithfulness" in parsed and "correctness" in parsed:
         try:
-            parsed = json.loads(match.group(0))
-            f_score = float(parsed.get("faithfulness", 80))
-            c_score = float(parsed.get("correctness", 80))
+            f_val = max(0.0, min(100.0, float(parsed["faithfulness"])))
+            c_val = max(0.0, min(100.0, float(parsed["correctness"])))
             rationale = str(parsed.get("rationale", "")).strip() or "No rationale returned."
-            parsed_ok = True
-        except Exception:
+            return f_val, c_val, rationale, True
+        except (TypeError, ValueError):
             pass
-    return f_score, c_score, rationale, parsed_ok
+    return None, None, "Judge response could not be parsed as valid JSON scores.", False
 
 
 def run_judge_sanity_check(
@@ -134,6 +171,7 @@ def run_judge_sanity_check(
     dense_weight: float = 0.5,
     top_k: int = 6,
     context_k: int = 4,
+    relevance_threshold: float = 0.25,
     api_key: str = "",
 ) -> List[Dict[str, Any]]:
     """
@@ -143,8 +181,9 @@ def run_judge_sanity_check(
     chunks = get_sample_document()
     faiss_db, bm25_ret = build_or_update_index(chunks, embed_model)
     resolved_key = api_key or os.getenv("GROQ_API_KEY", "")
-    llm = ChatGroq(model_name=model_name, temperature=0.0, api_key=resolved_key)
-    judge_llm = ChatGroq(model_name=judge_model, temperature=0.0, api_key=resolved_key)
+    effective_judge = _resolve_separate_judge_model(model_name, judge_model)
+    llm = _make_groq_llm(model_name, resolved_key)
+    judge_llm = _make_groq_llm(effective_judge, resolved_key)
 
     fabricated_claims = [
         "- Access tokens may also be extended to a 90-day TTL for legacy enterprise clients.",
@@ -164,13 +203,8 @@ def run_judge_sanity_check(
             use_reranker=True,
             cross_encoder=cross_encoder,
         )
-        scored = res["scored_chunks"]
-        context_str = "\n".join(
-            [
-                f"\n--- [Source: {s['doc'].metadata.get('source_name', 'Document')} | ID: {s['doc'].metadata.get('chunk_id')}] ---\n{s['doc'].page_content}\n"
-                for s in scored
-            ]
-        )
+        relevant = [s for s in res["scored_chunks"] if s["score"] >= relevance_threshold]
+        context_str, _ = format_context_chunks(relevant)
         real_ans = strip_think_tags(
             llm.invoke(build_grounded_prompt(context_str, q)).content
         )
@@ -198,23 +232,27 @@ def run_evaluation(
     top_k: int = 6,
     context_k: int = 4,
     relevance_threshold: float = 0.25,
+    use_reranker: bool = True,
     api_key: str = "",
 ) -> Dict[str, Any]:
     """
-    Runs the full RAG accuracy benchmark on the sample enterprise document.
-    Returns summary metrics and per-question results.
+    Runs the full RAG accuracy benchmark on the sample enterprise document,
+    matching the production app.py threshold gate, context formatting, and citation check.
     """
     chunks = get_sample_document()
     faiss_db, bm25_ret = build_or_update_index(chunks, embed_model)
     resolved_key = api_key or os.getenv("GROQ_API_KEY", "")
-    llm = ChatGroq(model_name=model_name, temperature=0.0, api_key=resolved_key)
-    judge_llm = ChatGroq(model_name=judge_model, temperature=0.0, api_key=resolved_key)
+    effective_judge = _resolve_separate_judge_model(model_name, judge_model)
+
+    llm = _make_groq_llm(model_name, resolved_key)
+    judge_llm = _make_groq_llm(effective_judge, resolved_key)
 
     in_domain_total = 0
     hits = 0
     mrr_sum = 0.0
     faithfulness_scores: List[float] = []
     correctness_scores: List[float] = []
+    valid_citation_cases = 0
     judge_fallbacks = 0
 
     off_topic_total = 0
@@ -236,27 +274,29 @@ def run_evaluation(
             dense_weight=dense_weight,
             top_k=top_k,
             context_k=context_k,
-            use_reranker=True,
-            cross_encoder=cross_encoder,
+            use_reranker=use_reranker,
+            cross_encoder=cross_encoder if use_reranker else None,
         )
         scored = res["scored_chunks"]
         top_prob = scored[0]["score"] if scored else 0.0
+        relevant = (
+            [s for s in scored if s["score"] >= relevance_threshold]
+            if use_reranker
+            else scored
+        )
 
         if is_off:
             off_topic_total += 1
-            passed_gate = top_prob < relevance_threshold
-            if passed_gate:
+            if not relevant:
                 threshold_gate_rejected += 1
                 rejected = True
                 rejection_stage = "Threshold Gate"
             else:
-                ctx = "\n".join(
-                    [f"[Source: {s['doc'].metadata.get('source_name', 'Document')} | ID: {s['doc'].metadata.get('chunk_id')}]\n{s['doc'].page_content}" for s in scored]
-                )
+                ctx, _ = format_context_chunks(relevant)
                 ans = strip_think_tags(
                     llm.invoke(build_grounded_prompt(ctx, q)).content
                 )
-                rejected = "NOT_FOUND" in ans[:40]
+                rejected = is_not_found_response(ans)
                 rejection_stage = "NOT_FOUND Sentinel (Gate Missed)" if rejected else "FAILED"
 
             if rejected:
@@ -265,17 +305,18 @@ def run_evaluation(
                 "question": q,
                 "type": category,
                 "hit": "N/A",
-                "top_relevance": f"{top_prob * 100:.1f}%",
+                "top_relevance": f"{top_prob * 100:.1f}%" if use_reranker else "RRF",
+                "citations": "N/A",
                 "faithfulness": "N/A",
                 "correctness": f"100% ({rejection_stage})" if rejected else "0% (False Positive)",
                 "rationale": rejection_stage,
             })
             continue
 
-        # In-domain evaluation using the shared production grounded prompt
+        # In-domain evaluation aligned with production threshold gate & shared prompt
         in_domain_total += 1
         hit_rank = 0
-        for idx, s in enumerate(scored, start=1):
+        for idx, s in enumerate(relevant, start=1):
             if expected_kw.lower() in s["doc"].page_content.lower():
                 hit_rank = idx
                 break
@@ -283,43 +324,66 @@ def run_evaluation(
             hits += 1
             mrr_sum += 1.0 / hit_rank
 
-        context_str = "\n".join(
-            [
-                f"\n--- [Source: {s['doc'].metadata.get('source_name', 'Document')} | ID: {s['doc'].metadata.get('chunk_id')}] ---\n{s['doc'].page_content}\n"
-                for s in scored
-            ]
-        )
+        if not relevant:
+            faithfulness_scores.append(0.0)
+            correctness_scores.append(0.0)
+            details.append({
+                "question": q,
+                "type": category,
+                "hit": "Miss (Below Gate)",
+                "top_relevance": f"{top_prob * 100:.1f}%",
+                "citations": "None",
+                "faithfulness": "0%",
+                "correctness": "0%",
+                "rationale": "All retrieved chunks fell below the relevance threshold.",
+            })
+            continue
+
+        context_str, retrieved_ids = format_context_chunks(relevant)
         gen_ans = strip_think_tags(
             llm.invoke(build_grounded_prompt(context_str, q)).content
         )
 
-        # Separate Judge LLM with separated Faithfulness vs Correctness rubric
+        valid_cits, invalid_cits = validate_citations(gen_ans, retrieved_ids)
+        cit_ok = bool(valid_cits) and not invalid_cits
+        if cit_ok:
+            valid_citation_cases += 1
+        cit_label = (
+            f"✅ {len(valid_cits)}" if cit_ok else (f"⚠️ Invalid ({len(invalid_cits)})" if invalid_cits else "None")
+        )
+
         f_score, c_score, rationale, parsed_ok = _evaluate_with_judge(
             judge_llm, context_str, item["expected_answer"], gen_ans
         )
-        if not parsed_ok:
+        if not parsed_ok or f_score is None or c_score is None:
             judge_fallbacks += 1
-
-        faithfulness_scores.append(f_score)
-        correctness_scores.append(c_score)
+            f_disp = "Parse Error"
+            c_disp = "Parse Error"
+        else:
+            faithfulness_scores.append(f_score)
+            correctness_scores.append(c_score)
+            f_disp = f"{f_score:.0f}%"
+            c_disp = f"{c_score:.0f}%"
 
         details.append({
             "question": q,
             "type": category,
             "hit": f"Rank #{hit_rank}" if hit_rank > 0 else "Miss",
-            "top_relevance": f"{top_prob * 100:.1f}%",
-            "faithfulness": f"{f_score:.0f}%",
-            "correctness": f"{c_score:.0f}%",
+            "top_relevance": f"{top_prob * 100:.1f}%" if use_reranker else "RRF",
+            "citations": cit_label,
+            "faithfulness": f_disp,
+            "correctness": c_disp,
             "rationale": rationale,
         })
 
     return {
         "generator_model": model_name,
-        "judge_model": judge_model,
+        "judge_model": effective_judge,
         "hit_rate": (hits / in_domain_total * 100) if in_domain_total else 0.0,
         "mrr": (mrr_sum / in_domain_total) if in_domain_total else 0.0,
         "avg_faithfulness": (sum(faithfulness_scores) / len(faithfulness_scores)) if faithfulness_scores else 0.0,
         "avg_correctness": (sum(correctness_scores) / len(correctness_scores)) if correctness_scores else 0.0,
+        "citation_validity": (valid_citation_cases / in_domain_total * 100) if in_domain_total else 0.0,
         "off_topic_rejection": (off_topic_rejected / off_topic_total * 100) if off_topic_total else 0.0,
         "threshold_gate_rejection": (threshold_gate_rejected / off_topic_total * 100) if off_topic_total else 0.0,
         "judge_calls": in_domain_total,
@@ -349,18 +413,18 @@ if __name__ == "__main__":
         print(
             f"Summary: Hit={res['hit_rate']:.1f}% | MRR={res['mrr']:.2f} | "
             f"Faith={res['avg_faithfulness']:.1f}% | Corr={res['avg_correctness']:.1f}% | "
+            f"Cits={res['citation_validity']:.1f}% | "
             f"OffTopic={res['off_topic_rejection']:.1f}% (Gate={res['threshold_gate_rejection']:.1f}%) | "
             f"Fallbacks={res['judge_fallbacks']} of {res['judge_calls']}"
         )
         for idx, d in enumerate(res["details"], start=1):
             print(
                 f"  [{idx}] ({d['type']}) {d['question']} -> "
-                f"Hit={d['hit']} | Rel={d['top_relevance']} | Faith={d['faithfulness']} | Corr={d['correctness']}"
+                f"Hit={d['hit']} | Rel={d['top_relevance']} | Cits={d['citations']} | "
+                f"Faith={d['faithfulness']} | Corr={d['correctness']}"
             )
-            if d["type"] == "In-Domain" and (
-                int(d["faithfulness"].rstrip("%")) < 100 or int(d["correctness"].rstrip("%")) < 100
-            ):
-                print(f"      Rationale (<100): {d['rationale']}")
+            if d["type"] == "In-Domain" and (d["faithfulness"] != "100%" or d["correctness"] != "100%"):
+                print(f"      Rationale: {d['rationale']}")
 
     print("\n--- 3-Run Summary (Mean & Range) ---")
     for key, label, suffix in [
@@ -368,6 +432,7 @@ if __name__ == "__main__":
         ("mrr", "MRR", ""),
         ("avg_faithfulness", "Faithfulness", "%"),
         ("avg_correctness", "Correctness", "%"),
+        ("citation_validity", "Citation Validity", "%"),
         ("off_topic_rejection", "Off-Topic Rejection (End-to-End)", "%"),
         ("threshold_gate_rejection", "Off-Topic Gate Only", "%"),
     ]:
@@ -380,9 +445,10 @@ if __name__ == "__main__":
     print("\n--- Judge Sanity Check (Fabricated Claims) ---")
     sanity = run_judge_sanity_check(emb, ce, model_name=GENERATOR_MODEL, judge_model=JUDGE_MODEL)
     for idx, s in enumerate(sanity, start=1):
+        below_100 = s["faithfulness"] is not None and s["faithfulness"] < 100
         print(
             f"  [Sanity {idx}] {s['question']}\n"
             f"    Fabricated: {s['fabricated_claim']}\n"
-            f"    Faithfulness={s['faithfulness']:.0f}% | Correctness={s['correctness']:.0f}% | Below100={s['faithfulness'] < 100}\n"
+            f"    Faithfulness={s['faithfulness']} | Correctness={s['correctness']} | Below100={below_100}\n"
             f"    Rationale: {s['rationale']}"
         )

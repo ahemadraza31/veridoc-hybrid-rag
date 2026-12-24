@@ -1,9 +1,48 @@
 import os
+import re
 import tempfile
 from typing import List, Tuple, Set
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.document_loaders import PyPDFLoader, TextLoader, Docx2txtLoader, CSVLoader
+
+TEXT_ENCODINGS = ("utf-8-sig", "utf-8", "cp1252", "latin-1")
+
+
+def sanitize_chunk_id_part(name: str) -> str:
+    """Remove characters that could interfere with bracketed citation parsing."""
+    cleaned = re.sub(r"[\[\],|\r\n`\"'\s]+", "_", name).strip("_")
+    return cleaned or "document"
+
+
+def _is_decode_error(exc: Exception) -> bool:
+    return isinstance(exc, UnicodeDecodeError) or isinstance(exc.__cause__, UnicodeDecodeError)
+
+
+def _load_text_with_fallback(path: str) -> List[Document]:
+    last_err = None
+    for enc in TEXT_ENCODINGS:
+        try:
+            return TextLoader(path, encoding=enc).load()
+        except Exception as err:
+            if _is_decode_error(err):
+                last_err = err
+                continue
+            raise
+    raise last_err if last_err else UnicodeDecodeError("utf-8", b"", 0, 1, "Could not decode text file")
+
+
+def _load_csv_with_fallback(path: str) -> List[Document]:
+    last_err = None
+    for enc in TEXT_ENCODINGS:
+        try:
+            return CSVLoader(path, encoding=enc).load()
+        except Exception as err:
+            if _is_decode_error(err):
+                last_err = err
+                continue
+            raise
+    raise last_err if last_err else UnicodeDecodeError("utf-8", b"", 0, 1, "Could not decode CSV file")
 
 
 def process_uploaded_files(
@@ -11,6 +50,8 @@ def process_uploaded_files(
     existing_files: Set[str],
     chunk_size: int = 750,
     chunk_overlap: int = 150,
+    max_total_chunks: int = 2500,
+    current_chunk_count: int = 0,
 ) -> Tuple[List[Document], List[str], List[str]]:
     """
     Parse uploaded files into chunked Documents, skipping already-indexed files.
@@ -19,6 +60,7 @@ def process_uploaded_files(
     all_chunks: List[Document] = []
     newly_indexed: List[str] = []
     messages: List[str] = []
+    seen_files: Set[str] = set(existing_files)
 
     text_splitter = RecursiveCharacterTextSplitter(
         chunk_size=chunk_size,
@@ -28,7 +70,7 @@ def process_uploaded_files(
 
     for uploaded_file in uploaded_files:
         fname = uploaded_file.name
-        if fname in existing_files:
+        if fname in seen_files:
             messages.append(f"Skipped `{fname}` (already indexed).")
             continue
 
@@ -44,9 +86,9 @@ def process_uploaded_files(
             elif file_ext == ".docx":
                 docs = Docx2txtLoader(tmp_path).load()
             elif file_ext == ".csv":
-                docs = CSVLoader(tmp_path).load()
+                docs = _load_csv_with_fallback(tmp_path)
             else:
-                docs = TextLoader(tmp_path, encoding="utf-8").load()
+                docs = _load_text_with_fallback(tmp_path)
 
             # Check for empty/scanned documents
             non_empty_docs = [d for d in docs if d.page_content and d.page_content.strip()]
@@ -60,17 +102,25 @@ def process_uploaded_files(
                 # Replace temp path with clean filename
                 doc.metadata["source"] = fname
                 doc.metadata["source_name"] = fname
-                doc.metadata["doc_type"] = file_ext.replace(".", "").upper()
+                doc.metadata["doc_type"] = file_ext.replace(".", "").upper() or "TXT"
                 if "page" in doc.metadata and isinstance(doc.metadata["page"], int):
                     doc.metadata["page_num"] = doc.metadata["page"] + 1
 
             chunks = text_splitter.split_documents(non_empty_docs)
+            if current_chunk_count + len(all_chunks) + len(chunks) > max_total_chunks:
+                messages.append(
+                    f"Skipped `{fname}` ({len(chunks)} chunks would exceed the {max_total_chunks}-chunk session limit)."
+                )
+                continue
+
+            safe_id_prefix = sanitize_chunk_id_part(fname)
             for idx, chunk in enumerate(chunks):
                 page_suffix = f"-p{chunk.metadata['page_num']}" if "page_num" in chunk.metadata else ""
-                chunk.metadata["chunk_id"] = f"{fname}{page_suffix}#chunk-{idx + 1}"
+                chunk.metadata["chunk_id"] = f"{safe_id_prefix}{page_suffix}#chunk-{idx + 1}"
 
             all_chunks.extend(chunks)
             newly_indexed.append(fname)
+            seen_files.add(fname)
 
         except Exception as e:
             messages.append(f"Failed to parse `{fname}`: {e}")

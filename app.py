@@ -3,11 +3,10 @@ import os
 import re
 import time
 import uuid
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any, Tuple, Optional
 import streamlit as st
 from dotenv import load_dotenv
 from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_groq import ChatGroq
 from sentence_transformers import CrossEncoder
 
 from ingest import process_uploaded_files, get_sample_document
@@ -15,26 +14,37 @@ from retrieval import (
     build_or_update_index,
     retrieve_and_rerank,
     validate_citations,
-    strip_think_tags,
+    is_not_found_response,
+    format_context_chunks,
+)
+from llm_utils import (
+    DEFAULT_MODEL,
+    MODEL_OPTIONS,
+    resolve_secret_key,
+    invoke_with_fallback,
+    start_stream_with_fallback,
+    sanitize_error_message,
 )
 from storage import (
     SESSION_ID_RE,
     save_persisted_state,
     save_chat_history,
     load_persisted_state,
+    clear_index_state,
     clear_persisted_state,
     purge_old_sessions,
 )
-from eval_suite import run_evaluation
+from eval_suite import run_evaluation, JUDGE_MODEL
 from prompts import build_grounded_prompt
 
 EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
+DEMO_DOC_NAME = "ACME_Enterprise_Arch_2026.pdf"
+MAX_TOTAL_CHUNKS = 2500
 
 # Load local .env if present
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
-# Streamlit Page Config
 st.set_page_config(
     page_title="VeriDoc AI — Enterprise Hybrid RAG",
     page_icon="⚡",
@@ -44,59 +54,241 @@ st.set_page_config(
 
 
 def _resolve_groq_key() -> str:
-    env_key = os.getenv("GROQ_API_KEY", "").strip()
-    if env_key:
-        return env_key
     try:
-        if "GROQ_API_KEY" in st.secrets:
-            return str(st.secrets["GROQ_API_KEY"]).strip()
-        for val in st.secrets.values():
-            if isinstance(val, dict) and "GROQ_API_KEY" in val:
-                return str(val["GROQ_API_KEY"]).strip()
+        secrets_obj = st.secrets
     except Exception:
-        pass
-    return st.session_state.get("user_groq_key", "").strip()
+        secrets_obj = None
+    return resolve_secret_key(
+        env_value=os.getenv("GROQ_API_KEY", ""),
+        secrets_obj=secrets_obj,
+        session_value=st.session_state.get("user_groq_key", ""),
+        key_name="GROQ_API_KEY",
+    )
 
 
 groq_api_key = _resolve_groq_key()
 
-# Theme-safe Custom Styling (works in both Light & Dark themes)
+# ----------------- MODERN ENTERPRISE UI STYLING -----------------
 st.markdown(
     """
 <style>
-    .main-header {
-        font-size: 2.1rem;
-        font-weight: 700;
-        margin-bottom: 0.2rem;
+    /* Clean page layout & breathing room */
+    .block-container {
+        padding-top: 1.5rem !important;
+        padding-bottom: 2.5rem !important;
+        max-width: 1180px;
     }
-    .sub-header {
-        font-size: 1.0rem;
-        opacity: 0.78;
-        margin-bottom: 1.2rem;
+
+    /* Hide default Streamlit hamburger & footer clutter */
+    #MainMenu { visibility: hidden; }
+    footer { visibility: hidden; }
+
+    /* Hero Banner */
+    .hero-shell {
+        padding: 1.35rem 1.55rem 1.2rem 1.55rem;
+        border-radius: 14px;
+        border: 1px solid rgba(99, 102, 241, 0.28);
+        background: linear-gradient(135deg, rgba(99, 102, 241, 0.14) 0%, rgba(15, 23, 42, 0.35) 55%, rgba(14, 165, 233, 0.10) 100%);
+        margin-bottom: 1.0rem;
     }
-    .metric-badge {
+    .hero-eyebrow {
         display: inline-block;
-        padding: 4px 10px;
-        border-radius: 6px;
-        background-color: rgba(100, 116, 139, 0.16);
-        border: 1px solid rgba(100, 116, 139, 0.3);
-        font-size: 0.84rem;
-        font-weight: 600;
-        margin-right: 6px;
-        margin-bottom: 4px;
+        font-size: 0.72rem;
+        font-weight: 700;
+        letter-spacing: 0.09em;
+        text-transform: uppercase;
+        color: #818CF8;
+        background: rgba(99, 102, 241, 0.14);
+        border: 1px solid rgba(99, 102, 241, 0.32);
+        padding: 3px 10px;
+        border-radius: 999px;
+        margin-bottom: 0.5rem;
     }
-    .chunk-card {
-        padding: 12px 14px;
-        border-radius: 8px;
-        border: 1px solid rgba(100, 116, 139, 0.35);
-        background-color: rgba(100, 116, 139, 0.08);
-        margin-bottom: 10px;
-        font-size: 0.9rem;
+    .hero-title {
+        font-size: 1.95rem;
+        font-weight: 800;
+        letter-spacing: -0.025em;
+        line-height: 1.15;
+        margin: 0 0 0.3rem 0;
+    }
+    .hero-sub {
+        font-size: 0.96rem;
+        opacity: 0.80;
+        margin: 0 0 0.9rem 0;
         line-height: 1.45;
     }
-    .chunk-meta {
+
+    /* Status Pill Strip */
+    .pill-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 7px;
+        align-items: center;
+    }
+    .status-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 4px 11px;
+        border-radius: 999px;
+        font-size: 0.80rem;
+        font-weight: 600;
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        background: rgba(148, 163, 184, 0.10);
+    }
+    .pill-ready {
+        border-color: rgba(16, 185, 129, 0.45);
+        background: rgba(16, 185, 129, 0.13);
+        color: #34D399;
+    }
+    .pill-idle {
+        border-color: rgba(245, 158, 11, 0.42);
+        background: rgba(245, 158, 11, 0.12);
+        color: #FBBF24;
+    }
+    .pill-accent {
+        border-color: rgba(99, 102, 241, 0.40);
+        background: rgba(99, 102, 241, 0.13);
+        color: #A5B4FC;
+    }
+
+    /* Segmented Radio Nav */
+    div[role="radiogroup"] {
+        gap: 0.45rem !important;
+        background: rgba(148, 163, 184, 0.08);
+        padding: 5px;
+        border-radius: 10px;
+        border: 1px solid rgba(148, 163, 184, 0.20);
+        width: fit-content;
+    }
+    div[role="radiogroup"] label {
+        padding: 0.32rem 0.85rem !important;
+        border-radius: 7px !important;
+        margin: 0 !important;
+        transition: background 0.15s ease;
+    }
+
+    /* Onboarding Cards */
+    .step-card {
+        padding: 1.0rem 1.1rem;
+        border-radius: 12px;
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        background: rgba(148, 163, 184, 0.06);
+        height: 100%;
+    }
+    .step-num {
+        font-size: 0.72rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.07em;
+        color: #818CF8;
+        margin-bottom: 0.3rem;
+    }
+    .step-title {
+        font-size: 0.98rem;
+        font-weight: 700;
+        margin-bottom: 0.3rem;
+    }
+    .step-desc {
+        font-size: 0.85rem;
+        opacity: 0.78;
+        line-height: 1.45;
+    }
+
+    /* Grounding Source Cards */
+    .chunk-card {
+        padding: 12px 15px;
+        border-radius: 10px;
+        border: 1px solid rgba(148, 163, 184, 0.24);
+        border-left: 3px solid #6366F1;
+        background: rgba(148, 163, 184, 0.07);
+        margin-bottom: 10px;
+        font-size: 0.89rem;
+        line-height: 1.5;
+    }
+    .chunk-header {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: center;
+        gap: 6px;
+        margin-bottom: 7px;
+        font-size: 0.81rem;
+    }
+    .chunk-id-tag {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 0.78rem;
+        padding: 2px 7px;
+        border-radius: 5px;
+        background: rgba(148, 163, 184, 0.14);
+    }
+    .score-pill {
+        font-weight: 700;
+        font-size: 0.76rem;
+        padding: 2px 8px;
+        border-radius: 999px;
+    }
+    .score-high { background: rgba(16, 185, 129, 0.16); color: #34D399; border: 1px solid rgba(16, 185, 129, 0.35); }
+    .score-mid  { background: rgba(245, 158, 11, 0.16); color: #FBBF24; border: 1px solid rgba(245, 158, 11, 0.35); }
+    .score-low  { background: rgba(148, 163, 184, 0.16); color: #94A3B8; border: 1px solid rgba(148, 163, 184, 0.30); }
+
+    /* Inspector Cards */
+    .insp-card {
+        padding: 10px 12px;
+        border-radius: 10px;
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        background: rgba(148, 163, 184, 0.06);
+        margin-bottom: 9px;
         font-size: 0.84rem;
-        margin-bottom: 6px;
+        line-height: 1.45;
+    }
+    .insp-rank {
+        font-weight: 700;
+        color: #818CF8;
+        margin-right: 5px;
+    }
+    .insp-status {
+        display: inline-block;
+        font-size: 0.72rem;
+        font-weight: 700;
+        padding: 1px 7px;
+        border-radius: 999px;
+        margin-left: 4px;
+    }
+    .st-kept { background: rgba(16, 185, 129, 0.16); color: #34D399; }
+    .st-drop { background: rgba(239, 68, 68, 0.15); color: #F87171; }
+    .st-cut  { background: rgba(148, 163, 184, 0.18); color: #94A3B8; }
+
+    /* Answer Footer Telemetry Bar */
+    .meta-strip {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 0.45rem;
+        margin-bottom: 0.25rem;
+    }
+    .meta-chip {
+        font-size: 0.75rem;
+        padding: 2px 8px;
+        border-radius: 6px;
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        background: rgba(148, 163, 184, 0.08);
+        opacity: 0.88;
+    }
+    .meta-ok { border-color: rgba(16, 185, 129, 0.38); color: #34D399; background: rgba(16, 185, 129, 0.10); }
+    .meta-warn { border-color: rgba(245, 158, 11, 0.40); color: #FBBF24; background: rgba(245, 158, 11, 0.10); }
+
+    /* Sidebar Brand */
+    .sidebar-brand {
+        font-size: 1.15rem;
+        font-weight: 800;
+        letter-spacing: -0.02em;
+        margin-bottom: 0.1rem;
+    }
+    .sidebar-sub {
+        font-size: 0.78rem;
+        opacity: 0.68;
+        margin-bottom: 0.8rem;
     }
 </style>
 """,
@@ -104,7 +296,7 @@ st.markdown(
 )
 
 
-# ----------------- CACHED MODELS -----------------
+# ----------------- CACHED MODELS & MAINTENANCE -----------------
 @st.cache_resource(show_spinner="Loading MiniLM Embeddings (normalized)...")
 def get_embedding_model():
     return HuggingFaceEmbeddings(
@@ -118,8 +310,8 @@ def get_cross_encoder():
     return CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
 
 
-@st.cache_resource
-def _run_startup_purge() -> int:
+@st.cache_resource(ttl=86400)
+def _run_scheduled_purge() -> int:
     try:
         return purge_old_sessions(max_age_days=7)
     except Exception:
@@ -136,7 +328,7 @@ if "session_id" not in st.session_state:
     st.session_state.session_id = valid_sid
     st.query_params["sid"] = valid_sid
 
-_run_startup_purge()
+_run_scheduled_purge()
 
 if "initialized" not in st.session_state:
     st.session_state.chat_history = []
@@ -147,6 +339,7 @@ if "initialized" not in st.session_state:
     st.session_state.dense_weight = 0.5
     st.session_state.last_inspection = None
     st.session_state.eval_results = None
+    st.session_state.pending_query = None
 
     embed_model = get_embedding_model()
     faiss_db, chunks, files, d_weight, chat_hist, warn_msg = load_persisted_state(
@@ -170,26 +363,79 @@ if "initialized" not in st.session_state:
     st.session_state.initialized = True
 
 
+# ----------------- UI HELPERS -----------------
+def _format_snippet_html(text: str) -> str:
+    """Clean markdown headers and join lines cleanly without smashing headings into body text."""
+    lines = []
+    for raw_line in str(text).splitlines():
+        cleaned = re.sub(r"^#+\s*", "", raw_line).strip()
+        if cleaned:
+            lines.append(html.escape(cleaned))
+    return " &middot; ".join(lines)
+
+
+def _score_pill_class(score_str: str) -> str:
+    if score_str.endswith("%"):
+        try:
+            val = float(score_str.rstrip("%"))
+            if val >= 70.0:
+                return "score-high"
+            if val >= 40.0:
+                return "score-mid"
+        except ValueError:
+            pass
+    return "score-low"
+
+
 def render_source_cards(sources: List[Dict[str, Any]]):
     for src in sources:
         safe_source = html.escape(str(src["source"]))
         safe_id = html.escape(str(src["chunk_id"]))
-        safe_score = html.escape(str(src["score"]))
-        clean_snip = re.sub(r"^#+\s*", "", str(src["snippet"]), flags=re.MULTILINE)
-        safe_snippet = html.escape(clean_snip).replace("\n", " ")
+        score_raw = str(src["score"])
+        safe_score = html.escape(score_raw)
+        score_cls = _score_pill_class(score_raw)
+        safe_snippet = _format_snippet_html(src["snippet"])
         st.markdown(
             f"""
             <div class="chunk-card">
-                <div class="chunk-meta">
-                    <strong>Source:</strong> {safe_source} &nbsp;|&nbsp;
-                    <strong>ID:</strong> <code>{safe_id}</code> &nbsp;|&nbsp;
-                    <strong>Relevance:</strong> <code>{safe_score}</code>
+                <div class="chunk-header">
+                    <div>
+                        <strong>📄 {safe_source}</strong> &nbsp;
+                        <span class="chunk-id-tag">{safe_id}</span>
+                    </div>
+                    <span class="score-pill {score_cls}">Relevance: {safe_score}</span>
                 </div>
-                <div>"{safe_snippet}"</div>
+                <div style="opacity: 0.90;">"{safe_snippet}"</div>
             </div>
             """,
             unsafe_allow_html=True,
         )
+
+
+def render_message_footer(
+    metrics: Dict[str, Any],
+    cit_info: str = "",
+    used_model: str = "",
+    fallback_notice: Optional[str] = None,
+):
+    chips = [
+        f'<span class="meta-chip">⏱️ Retrieval {metrics.get("retrieval_ms", 0)}ms</span>',
+        f'<span class="meta-chip">🎯 Rerank {metrics.get("rerank_ms", 0)}ms</span>',
+    ]
+    if metrics.get("prep_ms", 0) > 0:
+        chips.append(f'<span class="meta-chip">🔄 Prep {metrics["prep_ms"]}ms</span>')
+    chips.append(f'<span class="meta-chip">⚡ Gen {metrics.get("gen_ms", 0)}ms</span>')
+    chips.append(f'<span class="meta-chip">Total {metrics.get("total_ms", 0)}ms</span>')
+
+    if used_model:
+        chips.append(f'<span class="meta-chip">🤖 {html.escape(used_model)}</span>')
+    if fallback_notice:
+        chips.append(f'<span class="meta-chip meta-warn">🔀 {html.escape(fallback_notice)}</span>')
+    if cit_info:
+        cls = "meta-ok" if cit_info.startswith("✅") else ("meta-warn" if cit_info.startswith("⚠️") else "")
+        chips.append(f'<span class="meta-chip {cls}">{html.escape(cit_info)}</span>')
+
+    st.markdown(f'<div class="meta-strip">{"".join(chips)}</div>', unsafe_allow_html=True)
 
 
 def _prepare_recent_history(history: List[Dict[str, Any]]) -> List[Tuple[str, str]]:
@@ -210,11 +456,17 @@ def _prepare_recent_history(history: List[Dict[str, Any]]) -> List[Tuple[str, st
     return turns
 
 
-def rewrite_followup_query(llm: ChatGroq, query: str, history: List[Dict[str, Any]]) -> str:
+def rewrite_followup_query(
+    preferred_model: str,
+    temperature: float,
+    api_key: str,
+    query: str,
+    history: List[Dict[str, Any]],
+) -> Tuple[str, Optional[str]]:
     """Rewrite follow-up questions into standalone queries using recent conversation turns."""
     turns = _prepare_recent_history(history)
     if not turns:
-        return query
+        return query, None
     conv_text = "\n".join(
         f"{'USER' if r == 'human' else 'ASSISTANT'}: {c}" for r, c in turns
     )
@@ -224,13 +476,13 @@ def rewrite_followup_query(llm: ChatGroq, query: str, history: List[Dict[str, An
         f"Conversation:\n{conv_text}\n\nFollow-up: {query}"
     )
     try:
-        rewritten = strip_think_tags(llm.invoke(prompt).content)
-        if not rewritten:
-            raise ValueError("Empty rewrite")
-        return rewritten
+        rewritten, _, fb_notice = invoke_with_fallback(
+            prompt, preferred_model=preferred_model, temperature=min(temperature, 0.1), api_key=api_key
+        )
+        cleaned = rewritten.strip().strip('"').strip("'")
+        return (cleaned or query), fb_notice
     except Exception:
-        st.caption("ℹ️ Follow-up could not be rewritten; using the raw question.")
-        return query
+        return query, None
 
 
 def export_chat_markdown(history: List[Dict[str, Any]]) -> str:
@@ -246,9 +498,39 @@ def export_chat_markdown(history: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-# ----------------- SIDEBAR CONTROLS -----------------
+def _index_demo_document(dense_weight_val: float) -> Tuple[bool, str]:
+    if DEMO_DOC_NAME in st.session_state.indexed_files:
+        return False, f"`{DEMO_DOC_NAME}` is already indexed."
+    sample_chunks = get_sample_document()
+    embed_model = get_embedding_model()
+    combined_chunks = st.session_state.all_documents + sample_chunks
+    combined_files = st.session_state.indexed_files + [DEMO_DOC_NAME]
+    faiss_db, bm25_ret = build_or_update_index(
+        chunks=combined_chunks,
+        embed_model=embed_model,
+        existing_faiss=st.session_state.faiss_store,
+        new_chunks=sample_chunks,
+    )
+    st.session_state.all_documents = combined_chunks
+    st.session_state.indexed_files = combined_files
+    st.session_state.faiss_store = faiss_db
+    st.session_state.bm25_retriever = bm25_ret
+    st.session_state.startup_warning = None
+    save_persisted_state(
+        st.session_state.session_id,
+        faiss_db,
+        combined_chunks,
+        combined_files,
+        dense_weight_val,
+        embedding_model=EMBEDDING_MODEL_NAME,
+    )
+    return True, f"Loaded `{DEMO_DOC_NAME}` ({len(sample_chunks)} chunks)."
+
+
+# ----------------- SIDEBAR CONTROL DECK -----------------
 with st.sidebar:
-    st.markdown("### ⚙️ Pipeline Configuration")
+    st.markdown('<div class="sidebar-brand">⚡ VeriDoc AI</div>', unsafe_allow_html=True)
+    st.markdown('<div class="sidebar-sub">Enterprise Hybrid RAG Control Deck</div>', unsafe_allow_html=True)
 
     if not groq_api_key:
         entered_key = st.text_input(
@@ -261,39 +543,16 @@ with st.sidebar:
             st.session_state.user_groq_key = entered_key.strip()
             groq_api_key = entered_key.strip()
         else:
-            st.warning("Add `GROQ_API_KEY` in Streamlit Secrets (or paste above) to enable LLM answers.")
+            st.warning("Add `GROQ_API_KEY` in Streamlit Secrets or paste above to enable answers.")
 
     selected_model = st.selectbox(
-        "Inference LLM (Groq)",
-        ["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"],
-        index=0,
-        help="Groq LPU models for low-latency synthesis.",
+        "Inference Model (Groq)",
+        MODEL_OPTIONS,
+        index=MODEL_OPTIONS.index(DEFAULT_MODEL),
+        help="Automatic rate-limit fallback switches seamlessly to the next model if 429 occurs.",
     )
-    temperature = st.slider("Temperature", 0.0, 0.7, 0.1, 0.05)
+    st.caption("🔀 Automatic 429 rate-limit fallback enabled")
 
-    st.divider()
-    st.markdown("#### 🔍 Retrieval Tuning")
-    dense_weight = st.slider(
-        "Hybrid Ratio (0 = BM25 | 1 = FAISS)",
-        min_value=0.0,
-        max_value=1.0,
-        value=float(st.session_state.dense_weight),
-        step=0.1,
-    )
-    st.session_state.dense_weight = dense_weight
-
-    top_k = st.slider("Candidates to Retrieve (Top-K)", 2, 12, 6)
-    context_k = st.slider("Context Chunks Sent to LLM", 1, 8, 4)
-    use_reranker = st.toggle("Cross-Encoder Re-Ranking", value=True)
-    relevance_threshold = st.slider(
-        "Min Relevance Score (%)",
-        min_value=5,
-        max_value=80,
-        value=25,
-        step=5,
-        help="Chunks below this Cross-Encoder relevance score are treated as irrelevant.",
-    ) / 100.0
-    use_hyde = st.toggle("HyDE (Query Expansion)", value=False)
     strict_mode = st.toggle(
         "Strict Document-Only Mode",
         value=False,
@@ -301,19 +560,61 @@ with st.sidebar:
     )
 
     st.divider()
-    st.markdown("#### 📂 Document Management")
+    st.markdown("#### 📂 Knowledge Base")
     uploaded_files = st.file_uploader(
-        "Upload Enterprise Documents",
+        "Upload Documents (max 15 MB)",
         type=["pdf", "docx", "txt", "csv"],
         accept_multiple_files=True,
     )
 
-    if st.button("🚀 Index Uploaded Files", use_container_width=True):
+    col_idx, col_demo = st.columns(2)
+    with col_idx:
+        index_clicked = st.button("🚀 Index Files", use_container_width=True, type="primary")
+    with col_demo:
+        demo_clicked = st.button("📋 Demo Doc", use_container_width=True)
+
+    with st.expander("🎛️ Retrieval & Model Tuning", expanded=False):
+        dense_weight = st.slider(
+            "Hybrid Ratio (0 = BM25 · 1 = FAISS)",
+            min_value=0.0,
+            max_value=1.0,
+            value=float(st.session_state.dense_weight),
+            step=0.1,
+            help="Controls weighted Reciprocal Rank Fusion (RRF) candidate selection.",
+        )
+        st.session_state.dense_weight = dense_weight
+
+        use_reranker = st.toggle("Cross-Encoder Re-Ranking", value=True)
+        relevance_threshold = (
+            st.slider(
+                "Min Relevance Score (%)",
+                min_value=5,
+                max_value=80,
+                value=25,
+                step=5,
+                disabled=not use_reranker,
+                help="Chunks below this Cross-Encoder relevance score are filtered out.",
+            )
+            / 100.0
+        )
+        top_k = st.slider("Candidates per Retriever (Top-K)", 2, 12, 6)
+        context_k = st.slider("Context Chunks Sent to LLM", 1, 8, 4)
+        temperature = st.slider("Temperature", 0.0, 0.7, 0.1, 0.05)
+        use_hyde = st.toggle(
+            "HyDE Query Expansion",
+            value=False,
+            help="Generates a hypothetical answer passage for dense FAISS retrieval.",
+        )
+
+    if index_clicked:
         if uploaded_files:
             with st.spinner("Parsing, embedding & persisting..."):
                 existing_set = set(st.session_state.indexed_files)
                 new_chunks, newly_indexed, msgs = process_uploaded_files(
-                    uploaded_files, existing_files=existing_set
+                    uploaded_files,
+                    existing_files=existing_set,
+                    max_total_chunks=MAX_TOTAL_CHUNKS,
+                    current_chunk_count=len(st.session_state.all_documents),
                 )
                 for msg in msgs:
                     st.warning(msg)
@@ -332,6 +633,7 @@ with st.sidebar:
                     st.session_state.indexed_files = combined_files
                     st.session_state.faiss_store = faiss_db
                     st.session_state.bm25_retriever = bm25_ret
+                    st.session_state.startup_warning = None
                     save_persisted_state(
                         st.session_state.session_id,
                         faiss_db,
@@ -342,43 +644,21 @@ with st.sidebar:
                     )
                     st.success(f"Added {len(new_chunks)} chunks from {len(newly_indexed)} file(s).")
         else:
-            st.warning("Please upload at least one document first.")
+            st.warning("Upload at least one document first.")
 
-    if st.button("📋 Load Demo Enterprise Doc", use_container_width=True):
-        demo_name = "ACME_Enterprise_Arch_2026.pdf"
-        if demo_name in st.session_state.indexed_files:
-            st.info(f"`{demo_name}` is already indexed.")
-        else:
-            with st.spinner("Indexing demo document..."):
-                sample_chunks = get_sample_document()
-                embed_model = get_embedding_model()
-                combined_chunks = st.session_state.all_documents + sample_chunks
-                combined_files = st.session_state.indexed_files + [demo_name]
-                faiss_db, bm25_ret = build_or_update_index(
-                    chunks=combined_chunks,
-                    embed_model=embed_model,
-                    existing_faiss=st.session_state.faiss_store,
-                    new_chunks=sample_chunks,
-                )
-                st.session_state.all_documents = combined_chunks
-                st.session_state.indexed_files = combined_files
-                st.session_state.faiss_store = faiss_db
-                st.session_state.bm25_retriever = bm25_ret
-                save_persisted_state(
-                    st.session_state.session_id,
-                    faiss_db,
-                    combined_chunks,
-                    combined_files,
-                    dense_weight,
-                    embedding_model=EMBEDDING_MODEL_NAME,
-                )
-                st.success(f"Loaded `{demo_name}` ({len(sample_chunks)} chunks).")
+    if demo_clicked:
+        with st.spinner("Indexing demo document..."):
+            ok, msg = _index_demo_document(dense_weight)
+            if ok:
+                st.success(msg)
+            else:
+                st.info(msg)
 
-    # Granular Per-Document Delete
+    # Granular Per-Document Delete (preserves chat history when removing the last file)
     if st.session_state.indexed_files:
-        st.markdown("**Indexed Corpus (Persisted):**")
+        st.markdown("**Indexed Files**")
         for fname in list(st.session_state.indexed_files):
-            c1, c2 = st.columns([4, 1])
+            c1, c2 = st.columns([5, 1])
             c1.caption(f"📄 {fname}")
             if c2.button("✖", key=f"del_{fname}", help=f"Remove {fname}"):
                 remaining_chunks = [
@@ -390,9 +670,7 @@ with st.sidebar:
                 st.session_state.indexed_files = remaining_files
                 if remaining_chunks:
                     embed_model = get_embedding_model()
-                    faiss_db, bm25_ret = build_or_update_index(
-                        remaining_chunks, embed_model
-                    )
+                    faiss_db, bm25_ret = build_or_update_index(remaining_chunks, embed_model)
                     st.session_state.faiss_store = faiss_db
                     st.session_state.bm25_retriever = bm25_ret
                     save_persisted_state(
@@ -406,56 +684,71 @@ with st.sidebar:
                 else:
                     st.session_state.faiss_store = None
                     st.session_state.bm25_retriever = None
-                    clear_persisted_state(st.session_state.session_id)
+                    st.session_state.last_inspection = None
+                    clear_index_state(st.session_state.session_id)
                 st.rerun()
 
     st.divider()
     if st.session_state.chat_history:
         st.download_button(
-            "⬇️ Export Chat (Markdown)",
+            "⬇️ Export Transcript (.md)",
             data=export_chat_markdown(st.session_state.chat_history),
             file_name="veridoc_transcript.md",
             mime="text/markdown",
             use_container_width=True,
         )
 
-    if st.button("🗑️ Clear All & Reset", use_container_width=True):
+    if st.button("🗑️ Reset Session", use_container_width=True):
         st.session_state.chat_history = []
         st.session_state.faiss_store = None
         st.session_state.bm25_retriever = None
         st.session_state.all_documents = []
         st.session_state.indexed_files = []
         st.session_state.last_inspection = None
+        st.session_state.eval_results = None
+        st.session_state.startup_warning = None
+        st.session_state.pending_query = None
         clear_persisted_state(st.session_state.session_id)
         st.rerun()
 
 
-# ----------------- MAIN UI -----------------
-st.markdown('<div class="main-header">⚡ VeriDoc AI — Enterprise Hybrid RAG Platform</div>', unsafe_allow_html=True)
+# ----------------- MAIN HERO HEADER -----------------
+has_index = st.session_state.faiss_store is not None and st.session_state.bm25_retriever is not None
+dense_pct = int(round(dense_weight * 100))
+sparse_pct = 100 - dense_pct
+
+if has_index:
+    corpus_pill = (
+        f'<span class="status-pill pill-ready">● Ready · '
+        f'{len(st.session_state.indexed_files)} file(s) · '
+        f'{len(st.session_state.all_documents)} chunks</span>'
+    )
+else:
+    corpus_pill = '<span class="status-pill pill-idle">○ No documents indexed</span>'
+
 st.markdown(
-    '<div class="sub-header">Dense FAISS + Sparse BM25 · MS-MARCO Cross-Encoder Reranking · Grounded Citations & Evaluation</div>',
+    f"""
+    <div class="hero-shell">
+        <div class="hero-eyebrow">Hybrid RAG · Cross-Encoder Reranking · Verified Citations</div>
+        <div class="hero-title">⚡ VeriDoc AI</div>
+        <div class="hero-sub">
+            Ask questions over enterprise PDFs, Word docs, CSVs, and text files with weighted FAISS + BM25 search,
+            relevance-score gating, and verified inline citations.
+        </div>
+        <div class="pill-row">
+            {corpus_pill}
+            <span class="status-pill pill-accent">🤖 {html.escape(selected_model)} · Auto-Fallback</span>
+            <span class="status-pill">⚖️ {dense_pct}% FAISS / {sparse_pct}% BM25</span>
+            <span class="status-pill">🎯 Reranker: {"ON" if use_reranker else "OFF"}</span>
+            <span class="status-pill">🔒 Strict: {"ON" if strict_mode else "OFF"}</span>
+        </div>
+    </div>
+    """,
     unsafe_allow_html=True,
 )
 
 if st.session_state.get("startup_warning"):
     st.warning(st.session_state.startup_warning)
-
-has_index = st.session_state.faiss_store is not None and st.session_state.bm25_retriever is not None
-
-if not has_index:
-    st.info(
-        "👈 **No documents indexed yet:** Upload PDF/DOCX/TXT/CSV files or click **'📋 Load Demo Enterprise Doc'** in the sidebar."
-    )
-else:
-    dense_pct = int(dense_weight * 100)
-    sparse_pct = 100 - dense_pct
-    st.markdown(
-        f'<span class="metric-badge">🟢 Ready ({len(st.session_state.indexed_files)} file(s), {len(st.session_state.all_documents)} chunks)</span>'
-        f'<span class="metric-badge">⚖️ {dense_pct}% FAISS / {sparse_pct}% BM25</span>'
-        f'<span class="metric-badge">🎯 Reranker: {"ON" if use_reranker else "OFF"}</span>'
-        f'<span class="metric-badge">🔒 Strict: {"ON" if strict_mode else "OFF"}</span>',
-        unsafe_allow_html=True,
-    )
 
 active_view = st.radio(
     "Navigation",
@@ -463,29 +756,98 @@ active_view = st.radio(
     horizontal=True,
     label_visibility="collapsed",
 )
-st.divider()
 
 # ================= TAB 1: CHAT & Q&A =================
 if active_view == "💬 Chat & Q&A":
+    typed_query = st.chat_input("Ask a question about your documents...")
+    user_query = typed_query or st.session_state.pop("pending_query", None)
+
+    # Modern Welcome / Quick-Start Canvas when conversation is empty
+    if not st.session_state.chat_history and not user_query:
+        st.markdown("")
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            st.markdown(
+                """
+                <div class="step-card">
+                    <div class="step-num">01 · Hybrid Search</div>
+                    <div class="step-title">FAISS + BM25 Fusion</div>
+                    <div class="step-desc">Combines semantic embeddings with exact keyword matching via weighted Reciprocal Rank Fusion.</div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+        with c2:
+            st.markdown(
+                """
+                <div class="step-card">
+                    <div class="step-num">02 · Relevance Gate</div>
+                    <div class="step-title">Cross-Encoder Rerank</div>
+                    <div class="step-desc">Scores every candidate passage jointly with your query and filters low-relevance distractors.</div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+        with c3:
+            st.markdown(
+                """
+                <div class="step-card">
+                    <div class="step-num">03 · Grounded Proof</div>
+                    <div class="step-title">Verified Citations</div>
+                    <div class="step-desc">Validates every inline chunk ID against retrieved passages and handles off-topic queries safely.</div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+        st.markdown("")
+        if not has_index:
+            cta_left, cta_mid, cta_right = st.columns([1.2, 2.0, 1.2])
+            with cta_mid:
+                if st.button(
+                    "📋 Load Demo Enterprise Doc (ACME 2026 Architecture)",
+                    use_container_width=True,
+                    type="primary",
+                ):
+                    with st.spinner("Indexing ACME Enterprise Architecture doc..."):
+                        _index_demo_document(dense_weight)
+                    st.rerun()
+                st.caption("Or upload your own PDF, DOCX, TXT, or CSV files from the sidebar.")
+        else:
+            st.markdown("**Try a sample question:**")
+            if DEMO_DOC_NAME in st.session_state.indexed_files and len(st.session_state.indexed_files) == 1:
+                starters = [
+                    "What OAuth 2.0 flow and token expiration TTLs does ACME Corp mandate?",
+                    "How must developers resolve N+1 query spikes in Spring Boot & Hibernate?",
+                    "What was ACME Corp's 2025 annual revenue and EBITDA margin?",
+                ]
+            else:
+                starters = [
+                    "Summarize the main policies and technical requirements in these documents.",
+                    "List the most important numbers, SLAs, or deadlines mentioned.",
+                    "What risks, limitations, or guardrails are highlighted?",
+                ]
+            scols = st.columns(3)
+            for idx, q_text in enumerate(starters):
+                if scols[idx].button(q_text, key=f"starter_{idx}", use_container_width=True):
+                    st.session_state.pending_query = q_text
+                    st.rerun()
+
     chat_container = st.container()
     with chat_container:
         for message in st.session_state.chat_history:
             with st.chat_message(message["role"]):
                 st.markdown(message["content"])
                 if "metrics" in message:
-                    m = message["metrics"]
-                    cit_info = message.get("citation_check", "")
-                    st.caption(
-                        f"⏱️ Retrieval: {m.get('retrieval_ms', 0)}ms | Rerank: {m.get('rerank_ms', 0)}ms | "
-                        f"Gen: {m.get('gen_ms', 0)}ms | Total: {m.get('total_ms', 0)}ms"
-                        + (f" | {cit_info}" if cit_info else "")
+                    render_message_footer(
+                        message["metrics"],
+                        cit_info=message.get("citation_check", ""),
+                        used_model=message.get("used_model", ""),
+                        fallback_notice=message.get("fallback_notice"),
                     )
                 if message.get("sources"):
                     with st.expander(f"🔎 Grounding Sources ({len(message['sources'])} relevant chunk(s))"):
                         render_source_cards(message["sources"])
-
-    # Root-level chat_input stays pinned at the bottom below all chat messages
-    user_query = st.chat_input("Ask a question about your documents...")
 
     if user_query:
         with chat_container:
@@ -498,8 +860,10 @@ if active_view == "💬 Chat & Q&A":
                 if not groq_api_key:
                     raise ValueError("Groq API key is missing. Add it in Streamlit Secrets or the sidebar.")
 
-                t_start = time.time()
-                groq_llm = ChatGroq(model_name=selected_model, temperature=temperature, api_key=groq_api_key)
+                t_start = time.perf_counter()
+                used_model = selected_model
+                fallback_notice: Optional[str] = None
+                prep_ms = 0
 
                 # Case A: No documents indexed
                 if not has_index:
@@ -509,39 +873,57 @@ if active_view == "💬 Chat & Q&A":
                     cit_badge = ""
 
                     if strict_mode:
-                        answer_content = "🔒 **Strict Mode:** No documents are currently indexed. Please upload a document or load the demo document first."
+                        answer_content = (
+                            "🔒 **Strict Mode:** No documents are currently indexed. "
+                            "Upload a document or click **Load Demo Enterprise Doc** first."
+                        )
                         st.markdown(answer_content)
                         gen_ms = 0
                     else:
                         notice = "ℹ️ **Note:** No documents are currently indexed, so here is a general AI answer:\n\n"
                         st.markdown(notice)
-                        t_gen_start = time.time()
+                        t_gen_start = time.perf_counter()
 
                         fallback_msgs = _prepare_recent_history(st.session_state.chat_history) + [
                             ("human", user_query)
                         ]
-
-                        def stream_gen():
-                            for chunk in groq_llm.stream(fallback_msgs):
-                                yield chunk.content
-
-                        streamed_body = strip_think_tags(st.write_stream(stream_gen()))
+                        stream_iter, used_model, fallback_notice = start_stream_with_fallback(
+                            fallback_msgs,
+                            preferred_model=selected_model,
+                            temperature=temperature,
+                            api_key=groq_api_key,
+                        )
+                        streamed_body = str(st.write_stream(stream_iter)).strip()
+                        if not streamed_body:
+                            raise ValueError("Model returned an empty response.")
                         answer_content = notice + streamed_body
-                        gen_ms = int((time.time() - t_gen_start) * 1000)
+                        gen_ms = int((time.perf_counter() - t_gen_start) * 1000)
 
-                # Case B: Documents indexed -> Conversational Rewrite + Hybrid Search + Rerank
+                # Case B: Documents indexed -> Rewrite + Hybrid Search + Cross-Encoder Gate + Grounded LLM
                 else:
-                    standalone_query = rewrite_followup_query(
-                        groq_llm, user_query, st.session_state.chat_history
+                    t_prep_start = time.perf_counter()
+                    standalone_query, rw_notice = rewrite_followup_query(
+                        preferred_model=selected_model,
+                        temperature=temperature,
+                        api_key=groq_api_key,
+                        query=user_query,
+                        history=st.session_state.chat_history,
                     )
+                    if rw_notice:
+                        fallback_notice = rw_notice
+
                     dense_query = None
                     if use_hyde:
-                        hyde_resp = groq_llm.invoke(
-                            f"Write a concise technical passage answering: '{standalone_query}'"
+                        dense_query, used_model, hyde_notice = invoke_with_fallback(
+                            f"Write a concise technical passage answering: '{standalone_query}'",
+                            preferred_model=selected_model,
+                            temperature=temperature,
+                            api_key=groq_api_key,
                         )
-                        dense_query = strip_think_tags(hyde_resp.content)
+                        if hyde_notice:
+                            fallback_notice = hyde_notice
+                    prep_ms = int((time.perf_counter() - t_prep_start) * 1000)
 
-                    t_ret_start = time.time()
                     ret_out = retrieve_and_rerank(
                         query=standalone_query,
                         bm25_ret=st.session_state.bm25_retriever,
@@ -553,17 +935,9 @@ if active_view == "💬 Chat & Q&A":
                         cross_encoder=get_cross_encoder() if use_reranker else None,
                         dense_query=dense_query,
                     )
-                    retrieval_ms = int((time.time() - t_ret_start) * 1000)
+                    retrieval_ms = ret_out["retrieval_ms"]
+                    rerank_ms = ret_out["rerank_ms"]
 
-                    # Store for Retrieval Inspector tab
-                    st.session_state.last_inspection = {
-                        "query": standalone_query,
-                        "bm25_docs": ret_out["bm25_docs"],
-                        "faiss_docs_with_scores": ret_out["faiss_docs_with_scores"],
-                        "reranked": ret_out["scored_chunks"],
-                    }
-
-                    t_rerank_start = time.time()
                     scored_chunks = ret_out["scored_chunks"]
                     if use_reranker:
                         relevant_chunks = [
@@ -571,9 +945,23 @@ if active_view == "💬 Chat & Q&A":
                         ]
                     else:
                         relevant_chunks = scored_chunks
-                    rerank_ms = int((time.time() - t_rerank_start) * 1000)
 
-                    t_gen_start = time.time()
+                    kept_ids = {s["doc"].metadata.get("chunk_id") for s in relevant_chunks}
+                    st.session_state.last_inspection = {
+                        "query": standalone_query,
+                        "used_hyde": use_hyde,
+                        "use_reranker": use_reranker,
+                        "relevance_threshold": relevance_threshold,
+                        "context_k": context_k,
+                        "retrieval_ms": retrieval_ms,
+                        "rerank_ms": rerank_ms,
+                        "bm25_docs": ret_out["bm25_docs"],
+                        "faiss_docs_with_scores": ret_out["faiss_docs_with_scores"],
+                        "all_scored": ret_out["all_scored"],
+                        "kept_ids": kept_ids,
+                    }
+
+                    t_gen_start = time.perf_counter()
                     if not relevant_chunks:
                         sources_data = []
                         cit_badge = ""
@@ -591,43 +979,56 @@ if active_view == "💬 Chat & Q&A":
                             st.markdown(notice)
 
                             fallback_msgs = _prepare_recent_history(st.session_state.chat_history) + [
-                                ("human", standalone_query)
+                                ("human", user_query)
                             ]
-
-                            def stream_fallback():
-                                for chunk in groq_llm.stream(fallback_msgs):
-                                    yield chunk.content
-
-                            streamed_body = strip_think_tags(st.write_stream(stream_fallback()))
+                            stream_iter, used_model, fb_notice = start_stream_with_fallback(
+                                fallback_msgs,
+                                preferred_model=selected_model,
+                                temperature=temperature,
+                                api_key=groq_api_key,
+                            )
+                            if fb_notice:
+                                fallback_notice = fb_notice
+                            streamed_body = str(st.write_stream(stream_iter)).strip()
+                            if not streamed_body:
+                                raise ValueError("Model returned an empty response.")
                             answer_content = notice + streamed_body
                     else:
-                        context_str = ""
-                        retrieved_ids = []
+                        context_str, retrieved_ids = format_context_chunks(relevant_chunks)
                         sources_data = []
                         for rank_idx, item in enumerate(relevant_chunks, start=1):
                             doc = item["doc"]
                             prob = item["score"]
                             c_id = doc.metadata.get("chunk_id", "Unknown")
                             src_name = doc.metadata.get("source_name", "Document")
-                            retrieved_ids.append(c_id)
-                            context_str += f"\n--- [Source: {src_name} | ID: {c_id}] ---\n{doc.page_content}\n"
                             sources_data.append(
                                 {
                                     "source": src_name,
                                     "chunk_id": c_id,
                                     "score": f"{prob * 100:.1f}%" if item["logit"] is not None else f"Rank #{rank_idx}",
-                                    "snippet": doc.page_content[:220]
-                                    + ("..." if len(doc.page_content) > 220 else ""),
+                                    "snippet": doc.page_content[:240]
+                                    + ("..." if len(doc.page_content) > 240 else ""),
                                 }
                             )
 
                         grounded_prompt = build_grounded_prompt(context_str, standalone_query)
-                        raw_resp = strip_think_tags(groq_llm.invoke(grounded_prompt).content)
-                        if "NOT_FOUND" in raw_resp[:40]:
+                        raw_resp, used_model, gen_notice = invoke_with_fallback(
+                            grounded_prompt,
+                            preferred_model=selected_model,
+                            temperature=temperature,
+                            api_key=groq_api_key,
+                        )
+                        if gen_notice:
+                            fallback_notice = gen_notice
+
+                        if is_not_found_response(raw_resp):
                             sources_data = []
                             cit_badge = ""
                             if strict_mode:
-                                answer_content = "🔒 **Strict Mode:** Your uploaded documents do not contain enough information to answer this query."
+                                answer_content = (
+                                    "🔒 **Strict Mode:** Your uploaded documents do not contain enough "
+                                    "information to answer this query."
+                                )
                                 st.markdown(answer_content)
                             else:
                                 notice = (
@@ -637,14 +1038,19 @@ if active_view == "💬 Chat & Q&A":
                                 st.markdown(notice)
 
                                 fallback_msgs = _prepare_recent_history(st.session_state.chat_history) + [
-                                    ("human", standalone_query)
+                                    ("human", user_query)
                                 ]
-
-                                def stream_fb2():
-                                    for chunk in groq_llm.stream(fallback_msgs):
-                                        yield chunk.content
-
-                                streamed_body = strip_think_tags(st.write_stream(stream_fb2()))
+                                stream_iter, used_model, fb2_notice = start_stream_with_fallback(
+                                    fallback_msgs,
+                                    preferred_model=selected_model,
+                                    temperature=temperature,
+                                    api_key=groq_api_key,
+                                )
+                                if fb2_notice:
+                                    fallback_notice = fb2_notice
+                                streamed_body = str(st.write_stream(stream_iter)).strip()
+                                if not streamed_body:
+                                    raise ValueError("Model returned an empty response.")
                                 answer_content = notice + streamed_body
                         else:
                             answer_content = raw_resp
@@ -657,19 +1063,21 @@ if active_view == "💬 Chat & Q&A":
                             else:
                                 cit_badge = "ℹ️ No citations found in answer"
 
-                    gen_ms = int((time.time() - t_gen_start) * 1000)
+                    gen_ms = int((time.perf_counter() - t_gen_start) * 1000)
 
-                total_ms = int((time.time() - t_start) * 1000)
+                total_ms = int((time.perf_counter() - t_start) * 1000)
                 metrics = {
                     "retrieval_ms": retrieval_ms,
                     "rerank_ms": rerank_ms,
+                    "prep_ms": prep_ms,
                     "gen_ms": gen_ms,
                     "total_ms": total_ms,
                 }
-                st.caption(
-                    f"⏱️ Retrieval: {retrieval_ms}ms | Rerank: {rerank_ms}ms | "
-                    f"Gen: {gen_ms}ms | Total: {total_ms}ms"
-                    + (f" | {cit_badge}" if cit_badge else "")
+                render_message_footer(
+                    metrics,
+                    cit_info=cit_badge,
+                    used_model=used_model,
+                    fallback_notice=fallback_notice,
                 )
 
                 if sources_data:
@@ -684,75 +1092,131 @@ if active_view == "💬 Chat & Q&A":
                         "metrics": metrics,
                         "sources": sources_data,
                         "citation_check": cit_badge,
+                        "used_model": used_model,
+                        "fallback_notice": fallback_notice,
                     }
                 )
                 save_chat_history(st.session_state.session_id, st.session_state.chat_history)
 
             except Exception as e:
-                st.error(f"Error during query execution: {e}")
+                st.error(f"Query failed: {sanitize_error_message(e)}")
 
 # ================= TAB 2: RETRIEVAL INSPECTOR =================
 elif active_view == "🔍 Retrieval Inspector":
-    st.markdown("### 🔍 Hybrid Retrieval Inspector (BM25 vs FAISS vs Cross-Encoder)")
+    st.markdown("### 🔍 Hybrid Retrieval Inspector")
     insp = st.session_state.get("last_inspection")
     if not insp:
-        st.info("Run a query against your indexed documents in the **Chat & Q&A** tab to inspect BM25 vs FAISS vs Cross-Encoder rankings side by side.")
+        st.info(
+            "Ask a question against indexed documents in **Chat & Q&A** to inspect side-by-side "
+            "BM25, FAISS, and Cross-Encoder rankings here."
+        )
     else:
-        st.caption(f"**Last Standalone Query:** `{insp['query']}`")
+        hyde_tag = " · HyDE ON" if insp.get("used_hyde") else ""
+        st.caption(
+            f"**Standalone Query:** `{insp['query']}` · "
+            f"Retrieval `{insp.get('retrieval_ms', 0)}ms` · "
+            f"Rerank `{insp.get('rerank_ms', 0)}ms`{hyde_tag}"
+        )
         col_b, col_f, col_r = st.columns(3)
         with col_b:
-            st.markdown("#### 🔤 BM25 (Sparse Lexical)")
-            for i, d in enumerate(insp["bm25_docs"][:5], 1):
-                st.markdown(f"**#{i}** `{d.metadata.get('chunk_id')}`")
-                st.caption(d.page_content[:140] + "...")
+            st.markdown("#### 🔤 BM25 (Lexical)")
+            for i, d in enumerate(insp["bm25_docs"][:6], 1):
+                cid = html.escape(str(d.metadata.get("chunk_id")))
+                snip = _format_snippet_html(d.page_content[:145]) + "..."
+                st.markdown(
+                    f'<div class="insp-card"><span class="insp-rank">#{i}</span>'
+                    f'<span class="chunk-id-tag">{cid}</span><div style="margin-top:5px;opacity:0.84;">{snip}</div></div>',
+                    unsafe_allow_html=True,
+                )
         with col_f:
-            st.markdown("#### 🧠 FAISS (Dense Semantic)")
-            for i, (d, dist) in enumerate(insp["faiss_docs_with_scores"][:5], 1):
-                st.markdown(f"**#{i}** `{d.metadata.get('chunk_id')}` (L2: `{dist:.3f}`)")
-                st.caption(d.page_content[:140] + "...")
+            st.markdown("#### 🧠 FAISS (Semantic)")
+            for i, (d, dist) in enumerate(insp["faiss_docs_with_scores"][:6], 1):
+                cid = html.escape(str(d.metadata.get("chunk_id")))
+                snip = _format_snippet_html(d.page_content[:145]) + "..."
+                st.markdown(
+                    f'<div class="insp-card"><span class="insp-rank">#{i}</span>'
+                    f'<span class="chunk-id-tag">{cid}</span> '
+                    f'<span style="font-size:0.76rem;opacity:0.75;">L2 {dist:.3f}</span>'
+                    f'<div style="margin-top:5px;opacity:0.84;">{snip}</div></div>',
+                    unsafe_allow_html=True,
+                )
         with col_r:
-            st.markdown("#### 🎯 Final Reranked")
-            for i, item in enumerate(insp["reranked"][:5], 1):
+            st.markdown("#### 🎯 Reranked Pool")
+            all_scored = insp.get("all_scored", [])
+            kept_ids = insp.get("kept_ids", set())
+            thr = insp.get("relevance_threshold", 0.25)
+            ctx_k = insp.get("context_k", 4)
+            rerank_on = insp.get("use_reranker", True)
+
+            for i, item in enumerate(all_scored[:6], 1):
                 d = item["doc"]
-                if item["logit"] is None:
-                    st.markdown(f"**#{i}** `{d.metadata.get('chunk_id')}` (`Rank #{i}`)")
+                raw_cid = d.metadata.get("chunk_id")
+                cid = html.escape(str(raw_cid))
+                score_label = f"Rank #{i}" if item["logit"] is None else f"{item['score']*100:.1f}%"
+
+                if raw_cid in kept_ids:
+                    status_html = '<span class="insp-status st-kept">✓ Sent to LLM</span>'
+                elif rerank_on and item["score"] < thr:
+                    status_html = '<span class="insp-status st-drop">Below Gate</span>'
+                elif i > ctx_k:
+                    status_html = '<span class="insp-status st-cut">Outside Context-K</span>'
                 else:
-                    st.markdown(f"**#{i}** `{d.metadata.get('chunk_id')}` (`{item['score']*100:.1f}%`)")
-                st.caption(d.page_content[:140] + "...")
+                    status_html = '<span class="insp-status st-cut">Filtered</span>'
+
+                snip = _format_snippet_html(d.page_content[:145]) + "..."
+                st.markdown(
+                    f'<div class="insp-card"><span class="insp-rank">#{i}</span>'
+                    f'<span class="chunk-id-tag">{cid}</span> '
+                    f'<strong>{score_label}</strong>{status_html}'
+                    f'<div style="margin-top:5px;opacity:0.84;">{snip}</div></div>',
+                    unsafe_allow_html=True,
+                )
 
 # ================= TAB 3: ACCURACY & EVAL =================
 elif active_view == "📊 Accuracy & Eval":
-    st.markdown("### 📊 Automated RAG Accuracy Benchmark")
+    st.markdown("### 📊 Automated RAG Accuracy Smoke Test")
     st.write(
-        "Evaluates the pipeline across **10 curated test cases** (5 in-domain technical questions + 5 off-topic rejection checks: 2 general + 3 near-domain) "
-        "measuring **Retrieval Hit Rate@K**, **MRR**, **Faithfulness**, **Answer Correctness**, and **Off-Topic Rejection**."
+        "Evaluates the pipeline across **10 curated cases** (5 in-domain technical questions + "
+        "5 off-topic checks: 2 general + 3 near-domain) measuring **Hit Rate@K**, **MRR**, "
+        "**Faithfulness**, **Correctness**, **Citation Validity**, and **Off-Topic Rejection**."
     )
     eval_enabled = os.getenv("VERIDOC_ENABLE_EVAL", "").strip() == "1"
     if not eval_enabled:
-        st.info("Evaluation runner is disabled in this environment (set `VERIDOC_ENABLE_EVAL=1` to enable).")
-    elif st.button("▶️ Run Accuracy Benchmark Now"):
+        st.info("Evaluation runner is gated in public environments (set `VERIDOC_ENABLE_EVAL=1` locally to enable).")
+    elif st.button("▶️ Run Accuracy Smoke Test", type="primary"):
         if not groq_api_key:
             st.error("Groq API key is missing. Add it in `.env`, Streamlit Secrets, or the sidebar.")
         else:
-            with st.spinner("Running 10-case RAG evaluation suite..."):
-                results = run_evaluation(
-                    embed_model=get_embedding_model(),
-                    cross_encoder=get_cross_encoder(),
-                    model_name=selected_model,
-                    dense_weight=dense_weight,
-                    top_k=top_k,
-                    context_k=context_k,
-                    relevance_threshold=relevance_threshold,
-                    api_key=groq_api_key,
-                )
-                st.session_state.eval_results = results
+            try:
+                with st.spinner("Running 10-case RAG evaluation suite..."):
+                    results = run_evaluation(
+                        embed_model=get_embedding_model(),
+                        cross_encoder=get_cross_encoder(),
+                        model_name=selected_model,
+                        judge_model=JUDGE_MODEL,
+                        dense_weight=dense_weight,
+                        top_k=top_k,
+                        context_k=context_k,
+                        relevance_threshold=relevance_threshold,
+                        use_reranker=use_reranker,
+                        api_key=groq_api_key,
+                    )
+                    st.session_state.eval_results = results
+            except Exception as e:
+                st.error(f"Evaluation failed: {sanitize_error_message(e)}")
 
     if st.session_state.eval_results:
         res = st.session_state.eval_results
-        c1, c2, c3, c4, c5 = st.columns(5)
+        c1, c2, c3, c4, c5, c6 = st.columns(6)
         c1.metric("Hit Rate@K", f"{res['hit_rate']:.1f}%")
         c2.metric("MRR", f"{res['mrr']:.2f}")
         c3.metric("Faithfulness", f"{res['avg_faithfulness']:.1f}%")
         c4.metric("Correctness", f"{res['avg_correctness']:.1f}%")
-        c5.metric("Off-Topic Rejection", f"{res['off_topic_rejection']:.1f}%")
+        c5.metric("Citations Valid", f"{res.get('citation_validity', 0.0):.1f}%")
+        c6.metric("Off-Topic Reject", f"{res['off_topic_rejection']:.1f}%")
+        st.caption(
+            f"Generator: `{res['generator_model']}` · Judge: `{res['judge_model']}` · "
+            f"Gate-Only Off-Topic Rejection: `{res['threshold_gate_rejection']:.1f}%` · "
+            f"Judge Parse Failures: `{res['judge_fallbacks']}/{res['judge_calls']}`"
+        )
         st.dataframe(res["details"], use_container_width=True)

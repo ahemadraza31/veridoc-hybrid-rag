@@ -74,6 +74,10 @@ def save_chat_history(session_id: str, chat_history: List[Dict[str, Any]]) -> No
     _atomic_write_json(os.path.join(s_dir, "chat_history.json"), chat_history)
 
 
+def _join_warnings(existing: Optional[str], new_msg: str) -> str:
+    return f"{existing} | {new_msg}" if existing else new_msg
+
+
 def load_persisted_state(
     session_id: str,
     embed_model,
@@ -90,7 +94,11 @@ def load_persisted_state(
     if os.path.exists(chat_file):
         try:
             with open(chat_file, "r", encoding="utf-8") as f:
-                chat_history = json.load(f)
+                loaded_chat = json.load(f)
+            if isinstance(loaded_chat, list) and all(isinstance(m, dict) for m in loaded_chat):
+                chat_history = loaded_chat
+            else:
+                warning_msg = "Saved chat history had an unexpected format and was skipped."
         except Exception as e:
             warning_msg = f"Could not restore chat history: {e}"
 
@@ -102,6 +110,8 @@ def load_persisted_state(
         try:
             with open(meta_file, "r", encoding="utf-8") as f:
                 meta = json.load(f)
+            if not isinstance(meta, dict):
+                raise ValueError("metadata.json must be a JSON object")
 
             if "embedding_model" in meta and meta["embedding_model"] is not None:
                 saved_model = meta["embedding_model"]
@@ -112,11 +122,17 @@ def load_persisted_state(
                         [],
                         0.5,
                         chat_history,
-                        f"Saved index embedding model ({saved_model!r}) mismatches expected ({expected_embedding_model!r}). Please re-index.",
+                        _join_warnings(
+                            warning_msg,
+                            f"Saved index embedding model ({saved_model!r}) mismatches expected ({expected_embedding_model!r}). Please re-index.",
+                        ),
                     )
 
             with open(docs_file, "r", encoding="utf-8") as f:
                 raw_docs = json.load(f)
+            if not isinstance(raw_docs, list):
+                raise ValueError("documents.json must be a JSON array")
+
             chunks = [
                 Document(page_content=d["page_content"], metadata=d["metadata"])
                 for d in raw_docs
@@ -130,7 +146,10 @@ def load_persisted_state(
                         [],
                         0.5,
                         chat_history,
-                        f"Saved metadata chunk_count ({meta['chunk_count']}) mismatches chunks ({len(chunks)}). Please re-index.",
+                        _join_warnings(
+                            warning_msg,
+                            f"Saved metadata chunk_count ({meta['chunk_count']}) mismatches chunks ({len(chunks)}). Please re-index.",
+                        ),
                     )
 
             faiss_db = FAISS.load_local(
@@ -143,7 +162,10 @@ def load_persisted_state(
                     [],
                     0.5,
                     chat_history,
-                    f"Saved FAISS index count ({faiss_db.index.ntotal}) mismatches chunks ({len(chunks)}). Please re-index.",
+                    _join_warnings(
+                        warning_msg,
+                        f"Saved FAISS index count ({faiss_db.index.ntotal}) mismatches chunks ({len(chunks)}). Please re-index.",
+                    ),
                 )
 
             return (
@@ -155,9 +177,33 @@ def load_persisted_state(
                 warning_msg,
             )
         except Exception as e:
-            return None, [], [], 0.5, chat_history, f"Saved index could not be loaded ({e}). Please re-index."
+            return (
+                None,
+                [],
+                [],
+                0.5,
+                chat_history,
+                _join_warnings(warning_msg, f"Saved index could not be loaded ({e}). Please re-index."),
+            )
 
     return None, [], [], 0.5, chat_history, warning_msg
+
+
+def clear_index_state(session_id: str) -> None:
+    """Remove only persisted index artifacts while preserving saved chat_history.json."""
+    s_dir = get_session_dir(session_id)
+    if not os.path.exists(s_dir):
+        return
+    faiss_dir = os.path.join(s_dir, "faiss_index")
+    if os.path.exists(faiss_dir):
+        shutil.rmtree(faiss_dir, ignore_errors=True)
+    for fname in ("documents.json", "metadata.json"):
+        fpath = os.path.join(s_dir, fname)
+        if os.path.exists(fpath):
+            try:
+                os.remove(fpath)
+            except OSError:
+                pass
 
 
 def clear_persisted_state(session_id: str) -> None:
